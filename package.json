@@ -1,0 +1,95 @@
+{
+  "name": "lumaview-desktop",
+  "version": "1.0.0",
+  "author": "LumaView",
+  "description": "Universal desktop media viewer and player for iPhone HEIC photos, MOV/HEVC/Dolby Vision/ProRes videos, and Live Photos without file conversion.",
+  "main": "src/main/index.js",
+  "scripts": {
+    "start": "node scripts/launch-electron.js",
+    "setup:mpv": "powershell -ExecutionPolicy Bypass -File scripts/setup-mpv.ps1",
+    "setup:ffmpeg": "powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1",
+    "setup:deps": "npm run setup:mpv && npm run setup:ffmpeg",
+    "build:dir": "electron-builder --win dir",
+    "build:exe": "electron-builder --win",
+    "test:backend": "node tests/backend.test.js",
+    "test:e2e": "node scripts/launch-electron.js tests/electron.smoke.js"
+  },
+  "keywords": [
+    "electron",
+    "mpv",
+    "ffmpeg",
+    "heic",
+    "live-photo",
+    "video-player"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "heic-convert": "^2.1.0"
+  },
+  "devDependencies": {
+    "7zip-bin": "^5.2.0",
+    "electron": "^39.8.0",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.lumaview.player",
+    "productName": "LumaView",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "build/icon.png",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "vendor/mpv",
+        "to": "vendor/mpv"
+      },
+      {
+        "from": "vendor/ffmpeg",
+        "to": "vendor/ffmpeg"
+      }
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["heic", "heif", "avif", "webp", "jpg", "jpeg", "png", "tif", "tiff"],
+        "name": "LumaView Image",
+        "description": "Foto / Live Photo (LumaView)",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["mov", "mp4", "m4v", "mkv", "avi", "webm", "3gp", "ts", "mts"],
+        "name": "LumaView Video",
+        "description": "Video Media (LumaView)",
+        "role": "Viewer"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "LumaView-${version}-Setup.exe"
+    },
+    "portable": {
+      "artifactName": "LumaView-${version}-Portable.exe"
+    }
+  }
+}
