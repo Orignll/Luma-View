@@ -298,8 +298,182 @@ async function generateThumbnail(filePath, mediaType, cacheDir, motionOffset = n
   return thumbPath;
 }
 
+const VIDEO_FTYP_BRANDS = new Set([
+  'mp41', 'mp42', 'isom', 'iso2', 'iso3', 'iso4', 'iso5', 'iso6',
+  'avc1', 'qt  ', 'm4v ', 'm4vh', 'm4vp', '3gp4', '3gp5', '3gp6', '3g2a', 'f4v ', 'dash', 'nmp4'
+]);
+
+const IMAGE_FTYP_BRANDS = new Set([
+  'heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'avif', 'avis', 'crx '
+]);
+
+const MP4_NEXT_BOXES = new Set([
+  'moov', 'mdat', 'free', 'skip', 'wide', 'uuid', 'meta', 'udta', 'junk'
+]);
+
+async function readHeadAndTail(fh, size, chunkBytes = 512 * 1024) {
+  const headLen = Math.min(size, chunkBytes);
+  const headBuf = Buffer.allocUnsafe(headLen);
+  await fh.read(headBuf, 0, headLen, 0);
+
+  if (size <= chunkBytes) {
+    return { headBuf, tailBuf: Buffer.alloc(0), tailStart: size };
+  }
+
+  const tailLen = Math.min(size - headLen, chunkBytes);
+  const tailStart = size - tailLen;
+  const tailBuf = Buffer.allocUnsafe(tailLen);
+  await fh.read(tailBuf, 0, tailLen, tailStart);
+  return { headBuf, tailBuf, tailStart };
+}
+
+function findValidFtypInBuffer(buf, basePos, minAbsOffset = 0, { requireNextBox = false, requireVideoBrand = true } = {}) {
+  const minRel = Math.max(4, minAbsOffset - basePos + 4);
+  let searchFrom = minRel;
+  while (searchFrom < buf.length - 8) {
+    const idx = buf.indexOf('ftyp', searchFrom);
+    if (idx === -1) break;
+    searchFrom = idx + 4;
+
+    const boxStart = idx - 4;
+    if (boxStart < 0 || basePos + boxStart < minAbsOffset) continue;
+
+    const boxSize = buf.readUInt32BE(boxStart);
+    if (boxSize < 16 || boxSize > 64) continue;
+
+    const brand = buf.subarray(idx + 4, idx + 8).toString('latin1');
+    if (!/^[\x20-\x7e]{4}$/.test(brand)) continue;
+    const brandLower = brand.toLowerCase();
+    if (IMAGE_FTYP_BRANDS.has(brandLower)) continue;
+    if (requireVideoBrand && !VIDEO_FTYP_BRANDS.has(brandLower)) continue;
+
+    if (boxStart + boxSize + 8 <= buf.length) {
+      const nextSize = buf.readUInt32BE(boxStart + boxSize);
+      const nextType = buf.subarray(boxStart + boxSize + 4, boxStart + boxSize + 8).toString('latin1');
+      const nextOk = (nextSize >= 8 || nextSize === 0 || nextSize === 1) && MP4_NEXT_BOXES.has(nextType);
+      if (nextOk) {
+        return basePos + boxStart;
+      }
+      if (requireNextBox) continue;
+    } else if (requireNextBox) {
+      continue;
+    }
+
+    return basePos + boxStart;
+  }
+  return null;
+}
+
+function parseContainerMotionItem(xmpText) {
+  const itemBlocks = [];
+  const tagMatches = xmpText.matchAll(/<Container:Item\b[^>]*\/?>/gi);
+  for (const m of tagMatches) itemBlocks.push(m[0]);
+  const liMatches = xmpText.matchAll(/<rdf:li\b[\s\S]*?<\/rdf:li>/gi);
+  for (const m of liMatches) itemBlocks.push(m[0]);
+
+  for (const block of itemBlocks) {
+    const isMotionSemantic =
+      /(?:Item:)?Semantic=["']MotionPhoto["']/i.test(block) ||
+      /<(?:Item:)?Semantic>\s*MotionPhoto\s*<\/(?:Item:)?Semantic>/i.test(block);
+    if (!isMotionSemantic) continue;
+
+    const lenMatch =
+      block.match(/(?:Item:)?Length=["'](\d+)["']/i) ||
+      block.match(/<(?:Item:)?Length>\s*(\d+)\s*<\/(?:Item:)?Length>/i);
+    if (!lenMatch) continue;
+
+    const length = Number(lenMatch[1]);
+    if (!Number.isFinite(length) || length <= 1024) continue;
+
+    const padMatch =
+      block.match(/(?:Item:)?Padding=["'](\d+)["']/i) ||
+      block.match(/<(?:Item:)?Padding>\s*(\d+)\s*<\/(?:Item:)?Padding>/i);
+    const padding = padMatch ? Number(padMatch[1]) || 0 : 0;
+    return { length, padding };
+  }
+  return null;
+}
+
+function parseAppleMakerNoteContentId(buf) {
+  const sig = Buffer.from('Apple iOS\0', 'latin1');
+  let searchPos = 0;
+  while (searchPos < buf.length - 32) {
+    const base = buf.indexOf(sig, searchPos);
+    if (base === -1) break;
+    searchPos = base + sig.length;
+
+    // Apple iOS MakerNote header: "Apple iOS\0" (10B) + version (2B) + optional "MM"/"II" (2B) + IFD count
+    for (const ifdDelta of [14, 12]) {
+      const ifdStart = base + ifdDelta;
+      if (ifdStart + 2 > buf.length) continue;
+
+      const isLittleEndian = base + 12 < buf.length && buf[base + 12] === 0x49 && buf[base + 13] === 0x49;
+      const readU16 = (off) => (isLittleEndian ? buf.readUInt16LE(off) : buf.readUInt16BE(off));
+      const readU32 = (off) => (isLittleEndian ? buf.readUInt32LE(off) : buf.readUInt32BE(off));
+
+      const count = readU16(ifdStart);
+      if (count < 1 || count > 180) continue;
+      const entriesStart = ifdStart + 2;
+      if (entriesStart + count * 12 > buf.length) continue;
+
+      for (let i = 0; i < count; i++) {
+        const entryOff = entriesStart + i * 12;
+        const tag = readU16(entryOff);
+        if (tag !== 0x0011) continue; // Apple MakerNote tag 0x0011 = ContentIdentifier
+
+        const type = readU16(entryOff + 2);
+        const valCount = readU32(entryOff + 4);
+        if (type !== 2 || valCount < 6 || valCount > 128) continue;
+
+        const dataOffset = readU32(entryOff + 8);
+        const absData = base + dataOffset;
+        if (absData >= 0 && absData + valCount <= buf.length) {
+          const raw = buf.subarray(absData, absData + valCount).toString('latin1').replace(/\0+$/, '').trim();
+          if (raw && /^[\x20-\x7e]+$/.test(raw)) {
+            return raw;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
- * Checks whether a JPEG/HEIC file is an Android/Google/Samsung Motion Photo
+ * Extracts Apple Live Photo ContentIdentifier from JPEG/HEIC EXIF MakerNote or XMP.
+ */
+async function extractAppleContentIdentifier(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (!['.jpg', '.jpeg', '.heic', '.heif'].includes(ext)) return null;
+
+  let fh;
+  try {
+    fh = await fs.promises.open(filePath, 'r');
+    const stat = await fh.stat();
+    if (stat.size < 64 || stat.size > 120 * 1024 * 1024) return null;
+
+    const { headBuf, tailBuf } = await readHeadAndTail(fh, stat.size, 512 * 1024);
+    for (const buf of [headBuf, tailBuf]) {
+      if (!buf.length) continue;
+      const makerId = parseAppleMakerNoteContentId(buf);
+      if (makerId) return makerId;
+
+      const text = buf.toString('latin1');
+      const xmpMatch =
+        text.match(/(?:ContentIdentifier|AssetIdentifier)=["']([A-Za-z0-9-]{8,128})["']/) ||
+        text.match(/<[^>]*(?:ContentIdentifier|AssetIdentifier)>([A-Za-z0-9-]{8,128})<\//);
+      if (xmpMatch) return xmpMatch[1];
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fh) await fh.close();
+  }
+}
+
+/**
+ * Checks whether a JPEG/HEIC file is an Android/Google/Samsung/Xiaomi/OPPO Motion Photo
  * and returns the byte offset where the embedded MP4 begins.
  */
 async function detectMotionPhotoOffset(filePath) {
@@ -312,13 +486,13 @@ async function detectMotionPhotoOffset(filePath) {
     const stat = await fh.stat();
     if (stat.size < 4096 || stat.size > 80 * 1024 * 1024) return null;
 
-    const headLen = Math.min(stat.size, 128 * 1024);
-    const headBuf = Buffer.allocUnsafe(headLen);
-    await fh.read(headBuf, 0, headLen, 0);
-    const headText = headBuf.toString('latin1');
+    const { headBuf, tailBuf } = await readHeadAndTail(fh, stat.size, 512 * 1024);
+    const metaText = headBuf.toString('latin1') + '\n' + tailBuf.toString('latin1');
 
-    // Classic Google Pixel XMP: GCamera:MicroVideoOffset="1234567"
-    const microMatch = headText.match(/GCamera:MicroVideoOffset=["'](\d+)["']/);
+    // 1. Classic Google Pixel / Xiaomi XMP: GCamera:MicroVideoOffset / MicroVideoOffset
+    const microMatch =
+      metaText.match(/(?:GCamera:|Camera:|MiCamera:)?MicroVideoOffset=["'](\d+)["']/i) ||
+      metaText.match(/<(?:GCamera:|Camera:|MiCamera:)?MicroVideoOffset>(\d+)<\//i);
     if (microMatch) {
       const offsetFromEnd = Number(microMatch[1]);
       if (offsetFromEnd > 1024 && offsetFromEnd < stat.size) {
@@ -326,38 +500,68 @@ async function detectMotionPhotoOffset(filePath) {
       }
     }
 
-    // Modern Motion Photo (XMP Container:Directory Item:Semantic="MotionPhoto" ... Item:Length="...")
-    const isMotionXmp =
-      headText.includes('GCamera:MotionPhoto="1"') ||
-      headText.includes("GCamera:MotionPhoto='1'") ||
-      headText.includes('Semantic="MotionPhoto"') ||
-      headText.includes("Semantic='MotionPhoto'");
-
-    if (isMotionXmp) {
-      // Find the embedded MP4 'ftyp' box directly in the file tail/body
-      const mp4Sig = Buffer.from('ftypmp42');
-      const isoSig = Buffer.from('ftypisom');
-      const readLen = Math.min(stat.size, 15 * 1024 * 1024);
-      const startPos = stat.size - readLen;
-      const tailBuf = Buffer.allocUnsafe(readLen);
-      await fh.read(tailBuf, 0, readLen, startPos);
-
-      let idx = tailBuf.indexOf(mp4Sig);
-      if (idx === -1) idx = tailBuf.indexOf(isoSig);
-      if (idx >= 4) {
-        return startPos + idx - 4;
+    // 2. Motion Photo 1.0 Container:Directory Item:Length for Semantic="MotionPhoto"
+    const containerItem = parseContainerMotionItem(metaText);
+    if (containerItem && containerItem.length < stat.size) {
+      for (const cand of [
+        stat.size - containerItem.length - containerItem.padding,
+        stat.size - containerItem.length
+      ]) {
+        if (cand <= 64 || cand >= stat.size - 16) continue;
+        const probe = Buffer.allocUnsafe(Math.min(64, stat.size - cand));
+        await fh.read(probe, 0, probe.length, cand);
+        if (probe.subarray(4, 8).toString('latin1') === 'ftyp') {
+          return cand;
+        }
       }
     }
 
-    // Samsung MotionPhoto_Data marker
+    // 3. Motion Photo XMP markers (Google, Android CameraX, Xiaomi, OPPO/OnePlus, Vivo, Samsung)
+    const isMotionXmp =
+      /(?:GCamera:|Camera:|OpCamera:)?MotionPhoto=["']1["']/i.test(metaText) ||
+      /<(?:GCamera:|Camera:|OpCamera:)?MotionPhoto>\s*1\s*<\//i.test(metaText) ||
+      /(?:Item:)?Semantic=["']MotionPhoto["']/i.test(metaText) ||
+      /<(?:Item:)?Semantic>\s*MotionPhoto\s*<\/(?:Item:)?Semantic>/i.test(metaText) ||
+      /(?:GCamera:|Camera:|MiCamera:)?MicroVideo=["']1["']/i.test(metaText) ||
+      /OLivePhoto|OpCamera:MotionPhoto|LivePhoto=["']1["']/i.test(metaText);
+
+    const scanLen = Math.min(stat.size, 28 * 1024 * 1024);
+    const scanStart = stat.size - scanLen;
+    const scanBuf = Buffer.allocUnsafe(scanLen);
+    await fh.read(scanBuf, 0, scanLen, scanStart);
+
+    // 4. Samsung MotionPhoto_Data marker (JPEG & HEIC)
     const samsungSig = Buffer.from('MotionPhoto_Data');
-    const tailLen = Math.min(stat.size, 15 * 1024 * 1024);
-    const tailStart = stat.size - tailLen;
-    const scanBuf = Buffer.allocUnsafe(tailLen);
-    await fh.read(scanBuf, 0, tailLen, tailStart);
     const sIdx = scanBuf.indexOf(samsungSig);
     if (sIdx !== -1) {
-      return tailStart + sIdx + samsungSig.length;
+      const afterMarker = scanStart + sIdx + samsungSig.length;
+      const ftypNear = findValidFtypInBuffer(
+        scanBuf.subarray(sIdx + samsungSig.length, Math.min(scanBuf.length, sIdx + samsungSig.length + 256)),
+        afterMarker,
+        afterMarker,
+        { requireNextBox: false, requireVideoBrand: false }
+      );
+      return ftypNear !== null ? ftypNear : afterMarker;
+    }
+
+    const minEmbeddedOffset = ext === '.heic' || ext === '.heif' ? 64 : 128;
+
+    if (isMotionXmp) {
+      const found = findValidFtypInBuffer(scanBuf, scanStart, minEmbeddedOffset, {
+        requireNextBox: false,
+        requireVideoBrand: true
+      });
+      if (found !== null) return found;
+    }
+
+    // 5. Fallback for JPEGs with custom/unrecognized vendor XMP (e.g. Vivo/OPPO/Xiaomi variants)
+    // Require strict two-box MP4 validation (ftyp + valid video brand + immediate next box)
+    if (ext === '.jpg' || ext === '.jpeg') {
+      const strictFound = findValidFtypInBuffer(scanBuf, scanStart, minEmbeddedOffset, {
+        requireNextBox: true,
+        requireVideoBrand: true
+      });
+      if (strictFound !== null) return strictFound;
     }
 
     return null;
@@ -375,5 +579,6 @@ module.exports = {
   summarizeProbe,
   decodeImageToBuffer,
   generateThumbnail,
-  detectMotionPhotoOffset
+  detectMotionPhotoOffset,
+  extractAppleContentIdentifier
 };

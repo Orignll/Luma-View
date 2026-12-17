@@ -11,7 +11,8 @@ const {
   summarizeProbe,
   decodeImageToBuffer,
   generateThumbnail,
-  detectMotionPhotoOffset
+  detectMotionPhotoOffset,
+  extractAppleContentIdentifier
 } = require('../src/main/ffmpegTools');
 const { scanFolder, scanDroppedPaths } = require('../src/main/mediaScanner');
 const { MediaServer } = require('../src/main/mediaServer');
@@ -167,7 +168,76 @@ async function main() {
     const filesAfter = (await fs.promises.readdir(mediaDir)).sort();
     assert.deepStrictEqual(filesAfter, filesBefore, 'Source media directory must stay untouched');
 
-    console.log('ALL BACKEND TESTS PASSED:', items.length, 'media items verified cleanly.');
+    // 6. Single-file open on Live Photo .MOV finds sibling .JPG
+    const singleMovDrop = await scanDroppedPaths([liveMov]);
+    assert.strictEqual(singleMovDrop.length, 1);
+    assert.strictEqual(singleMovDrop[0].type, 'live-photo');
+    assert.strictEqual(singleMovDrop[0].stillPath, liveJpg);
+
+    // 7. Renamed iPhone Live Photo pair matched via Apple MakerNote ContentIdentifier + single .MOV open
+    const renamedDir = path.join(tmpRoot, 'renamed_live');
+    await fs.promises.mkdir(renamedDir, { recursive: true });
+    const cidStr = 'A1B2C3D4-E5F6-7890-ABCD-1234567890EF';
+    const cidBytes = Buffer.from(`${cidStr}\0`, 'latin1');
+    const makerHeader = Buffer.alloc(14 + 2 + 12);
+    Buffer.from('Apple iOS\0', 'latin1').copy(makerHeader, 0);
+    makerHeader.writeUInt16BE(1, 10);
+    Buffer.from('MM', 'latin1').copy(makerHeader, 12);
+    makerHeader.writeUInt16BE(1, 14); // 1 IFD entry
+    makerHeader.writeUInt16BE(0x0011, 16); // Tag 0x0011 = ContentIdentifier
+    makerHeader.writeUInt16BE(2, 18); // ASCII type
+    makerHeader.writeUInt32BE(cidBytes.length, 20);
+    makerHeader.writeUInt32BE(makerHeader.length, 24);
+    const makerBlock = Buffer.concat([makerHeader, cidBytes]);
+
+    const renamedPhoto = path.join(renamedDir, 'Liburan (1).jpg');
+    const renamedMov = path.join(renamedDir, 'Video_Clip.MOV');
+    await fs.promises.writeFile(renamedPhoto, Buffer.concat([baseBytes.subarray(0, 20), makerBlock, baseBytes.subarray(20)]));
+    runFfmpeg([
+      '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=30:duration=2.0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-movflags', 'use_metadata_tags',
+      '-metadata', `com.apple.quicktime.content.identifier=${cidStr}`,
+      renamedMov
+    ]);
+
+    assert.strictEqual(await extractAppleContentIdentifier(renamedPhoto), cidStr);
+    const renamedItems = await scanFolder(renamedDir);
+    assert.strictEqual(renamedItems.length, 1);
+    assert.strictEqual(renamedItems[0].type, 'live-photo');
+    assert.strictEqual(renamedItems[0].stillPath, renamedPhoto);
+    assert.strictEqual(renamedItems[0].motionPath, renamedMov);
+
+    const dropRenamedMov = await scanDroppedPaths([renamedMov]);
+    assert.strictEqual(dropRenamedMov.length, 1);
+    assert.strictEqual(dropRenamedMov[0].type, 'live-photo');
+
+    // 8. Modern Android Camera:MotionPhoto + Container:Directory Item:Length + custom ftyp brand past 150KB
+    const modernDir = path.join(tmpRoot, 'modern_motion');
+    await fs.promises.mkdir(modernDir, { recursive: true });
+    const mp4BrandBytes = Buffer.from(mp4Bytes);
+    const ftypPos = mp4BrandBytes.indexOf('ftyp');
+    assert(ftypPos >= 4);
+    Buffer.from('mp41', 'latin1').copy(mp4BrandBytes, ftypPos + 4);
+    const padding = Buffer.alloc(160 * 1024, 0x20);
+    const modernXmp = Buffer.from(
+      `<x:xmpmeta><rdf:Description Camera:MotionPhoto="1"><Container:Directory><rdf:Seq><rdf:li><Container:Item Item:Mime="image/jpeg" Item:Semantic="Primary" Item:Length="0"/></rdf:li><rdf:li><Container:Item Item:Mime="video/mp4" Item:Semantic="MotionPhoto" Item:Length="${mp4BrandBytes.length}"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description></x:xmpmeta>`,
+      'latin1'
+    );
+    const modernMotionJpg = path.join(modernDir, 'modern_pixel.jpg');
+    await fs.promises.writeFile(modernMotionJpg, Buffer.concat([baseBytes, padding, modernXmp, mp4BrandBytes]));
+    const modernOffset = await detectMotionPhotoOffset(modernMotionJpg);
+    assert.strictEqual(modernOffset, baseBytes.length + padding.length + modernXmp.length);
+
+    // 9. Samsung MotionPhoto_Data + trailing SEFT footer
+    const samMotionJpg = path.join(modernDir, 'samsung_seft.jpg');
+    const samMarker = Buffer.from('MotionPhoto_Data', 'latin1');
+    const seftFooter = Buffer.from('SEFT_TRAILER_END_SEFH', 'latin1');
+    await fs.promises.writeFile(samMotionJpg, Buffer.concat([baseBytes, samMarker, mp4Bytes, seftFooter]));
+    const samOffset = await detectMotionPhotoOffset(samMotionJpg);
+    assert.strictEqual(samOffset, baseBytes.length + samMarker.length);
+
+    console.log('ALL BACKEND TESTS PASSED:', items.length, 'media items + Live/Motion variants verified cleanly.');
   } finally {
     await fs.promises.rm(tmpRoot, { recursive: true, force: true });
   }

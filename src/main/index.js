@@ -1,7 +1,7 @@
 const { app, BrowserWindow, dialog, ipcMain } = require('electron');
 const fs = require('fs');
 const path = require('path');
-const { probeMedia, summarizeProbe } = require('./ffmpegTools');
+const { probeMedia, summarizeProbe, extractAppleContentIdentifier } = require('./ffmpegTools');
 const { scanFolder, scanDroppedPaths } = require('./mediaScanner');
 const { MediaServer } = require('./mediaServer');
 const { MpvController } = require('./mpvController');
@@ -17,6 +17,7 @@ let currentMode = 'idle'; // 'idle' | 'photo' | 'video' | 'live'
 let livePlaying = false;
 let liveLoop = false;
 let livePreloadPromise = null;
+let liveSessionSeq = 0;
 const inspectCache = new Map();
 let pendingInitialPaths = [];
 
@@ -125,6 +126,11 @@ async function ensureMpvStarted() {
         });
       }
     });
+    mpv.on('log', (msg) => {
+      if (/error|failed|fatal|vo/i.test(msg)) {
+        console.error('[mpv]', msg);
+      }
+    });
     mpv.on('exit', (code) => {
       if (code !== 0 && code !== null && mainWin && !mainWin.isDestroyed()) {
         mainWin.webContents.send('player:error', `mpv exited unexpectedly (code ${code})`);
@@ -167,7 +173,7 @@ async function createWindows() {
   videoWin = new BrowserWindow({
     parent: mainWin,
     frame: false,
-    transparent: false,
+    transparent: true,
     show: false,
     resizable: false,
     movable: false,
@@ -177,11 +183,12 @@ async function createWindows() {
     skipTaskbar: true,
     focusable: false,
     hasShadow: false,
-    backgroundColor: '#090a0e'
+    backgroundColor: '#00000000'
   });
 
   // Pass mouse clicks/hover/wheel through the video surface straight to the HTML stage
   videoWin.setIgnoreMouseEvents(true);
+  await videoWin.loadURL('data:text/html,<html style="background:transparent"><body style="background:transparent;margin:0"></body></html>');
 
   const syncEvents = ['move', 'resize', 'maximize', 'unmaximize', 'minimize', 'restore', 'enter-full-screen', 'leave-full-screen'];
   for (const ev of syncEvents) {
@@ -295,6 +302,10 @@ function registerIpcHandlers() {
     if (item.stillPath) {
       try {
         result.still = await probeCached(item.stillPath);
+        if (result.still && !result.still.contentIdentifier) {
+          const cid = await extractAppleContentIdentifier(item.stillPath);
+          if (cid) result.still.contentIdentifier = cid;
+        }
       } catch {
         result.still = null;
       }
@@ -329,6 +340,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('player:hide-surface', async () => {
+    liveSessionSeq++;
     currentMode = 'photo';
     livePlaying = false;
     livePreloadPromise = null;
@@ -340,6 +352,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('player:load-video', async (_, item, opts = {}) => {
+    liveSessionSeq++;
     await ensureMpvStarted();
     currentMode = 'video';
     livePlaying = false;
@@ -356,44 +369,60 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('player:preload-live', async (_, item) => {
+    const seq = ++liveSessionSeq;
     livePreloadPromise = (async () => {
       await ensureMpvStarted();
+      if (seq !== liveSessionSeq) return;
       currentMode = 'live';
       livePlaying = false;
       videoVisible = false;
       syncVideoBounds();
       const src = getPlayableMotionSource(item);
-      if (!src) return;
+      if (!src || seq !== liveSessionSeq) return;
       await mpv.loadFile(src, { autoplay: false, loop: false });
     })();
     return livePreloadPromise;
   });
 
   ipcMain.handle('player:play-live', async (_, opts = {}) => {
+    const seq = liveSessionSeq;
     if (livePreloadPromise) {
-      await livePreloadPromise;
+      await livePreloadPromise.catch(() => {});
     }
+    if (seq !== liveSessionSeq) return;
     await ensureMpvStarted();
+    if (seq !== liveSessionSeq) return;
     currentMode = 'live';
     liveLoop = Boolean(opts.loop);
     livePlaying = true;
+
+    const src = opts.item ? getPlayableMotionSource(opts.item) : null;
+    if (src && mpv.state.path !== src) {
+      await mpv.loadFile(src, { autoplay: false, loop: liveLoop });
+    }
+    if (!mpv.fileLoaded) {
+      await mpv.waitForFileLoaded(4000);
+    }
+    if (seq !== liveSessionSeq) return;
+
     await mpv.setProperty('loop-file', liveLoop ? 'inf' : 'no');
     if (typeof opts.mute === 'boolean') {
       await mpv.setMute(opts.mute);
     }
-    await mpv.seekAbsolute(0);
+    await mpv.seekAbsolute(0).catch(() => {});
     await mpv.play();
     videoVisible = true;
     syncVideoBounds();
   });
 
   ipcMain.handle('player:stop-live', async () => {
+    liveSessionSeq++;
     livePlaying = false;
     videoVisible = false;
     syncVideoBounds();
     if (mpv && mpv.ready) {
       await mpv.pause();
-      await mpv.seekAbsolute(0);
+      await mpv.seekAbsolute(0).catch(() => {});
     }
   });
 

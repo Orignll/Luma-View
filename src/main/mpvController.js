@@ -44,6 +44,9 @@ class MpvController extends EventEmitter {
     this.rxBuffer = '';
     this.ready = false;
     this.disposed = false;
+    this._startPromise = null;
+    this.fileLoaded = false;
+    this._fileLoadedWaiters = [];
     this.state = {
       path: null,
       pause: true,
@@ -59,59 +62,69 @@ class MpvController extends EventEmitter {
   }
 
   async start(nativeWindowHandleBuffer) {
-    if (this.proc) return;
-    this.disposed = false;
-    this.wid = hwndBufferToId(nativeWindowHandleBuffer);
-    this.pipePath = `\\\\.\\pipe\\lumaview-mpv-${process.pid}-${Date.now()}`;
+    if (this.ready && this.proc) return;
+    if (this._startPromise) return this._startPromise;
 
-    const args = [
-      `--wid=${this.wid}`,
-      `--input-ipc-server=${this.pipePath}`,
-      '--idle=yes',
-      '--keep-open=yes',
-      '--vo=gpu-next,gpu',
-      '--hwdec=auto-safe',
-      '--tone-mapping=auto',
-      '--hdr-compute-peak=yes',
-      '--hr-seek=yes',
-      '--keepaspect=yes',
-      '--background-color=#090a0e',
-      '--no-osc',
-      '--no-osd-bar',
-      '--osd-level=0',
-      '--no-input-default-bindings',
-      '--input-vo-keyboard=no',
-      '--no-input-cursor',
-      '--quiet'
-    ];
+    this._startPromise = (async () => {
+      this.disposed = false;
+      this.wid = hwndBufferToId(nativeWindowHandleBuffer);
+      this.pipePath = `\\\\.\\pipe\\lumaview-mpv-${process.pid}-${Date.now()}`;
 
-    this.proc = spawn(this.mpvBin, args, {
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+      const args = [
+        `--wid=${this.wid}`,
+        `--input-ipc-server=${this.pipePath}`,
+        '--idle=yes',
+        '--keep-open=yes',
+        '--vo=gpu-next,gpu',
+        '--hwdec=auto-safe',
+        '--tone-mapping=auto',
+        '--hdr-compute-peak=yes',
+        '--hr-seek=yes',
+        '--keepaspect=yes',
+        '--background-color=#090a0e',
+        '--no-osc',
+        '--no-osd-bar',
+        '--osd-level=0',
+        '--no-input-default-bindings',
+        '--input-vo-keyboard=no',
+        '--no-input-cursor',
+        '--quiet'
+      ];
 
-    this.proc.stderr.on('data', (chunk) => {
-      const msg = chunk.toString('utf8').trim();
-      if (msg) {
-        this.emit('log', msg);
-      }
-    });
+      this.proc = spawn(this.mpvBin, args, {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
 
-    this.proc.on('exit', (code) => {
-      this.ready = false;
-      this._rejectAllPending(new Error(`mpv exited with code ${code}`));
-      if (this.socket) {
-        this.socket.destroy();
-        this.socket = null;
-      }
-      this.proc = null;
-      this.emit('exit', code);
-    });
+      this.proc.stderr.on('data', (chunk) => {
+        const msg = chunk.toString('utf8').trim();
+        if (msg) {
+          this.emit('log', msg);
+        }
+      });
 
-    await this._connectPipeWithRetry(50, 80);
-    await this._setupObservers();
-    this.ready = true;
-    this.emit('ready');
+      this.proc.on('exit', (code) => {
+        this.ready = false;
+        this._rejectAllPending(new Error(`mpv exited with code ${code}`));
+        if (this.socket) {
+          this.socket.destroy();
+          this.socket = null;
+        }
+        this.proc = null;
+        this.emit('exit', code);
+      });
+
+      await this._connectPipeWithRetry(50, 80);
+      await this._setupObservers();
+      this.ready = true;
+      this.emit('ready');
+    })();
+
+    try {
+      await this._startPromise;
+    } finally {
+      this._startPromise = null;
+    }
   }
 
   _connectPipeWithRetry(maxAttempts, delayMs) {
@@ -190,8 +203,12 @@ class MpvController extends EventEmitter {
     if (msg.event === 'property-change') {
       this._handlePropertyChange(msg.name, msg.data);
     } else if (msg.event === 'file-loaded') {
+      this.fileLoaded = true;
+      this._resolveFileLoadedWaiters(true);
       this.emit('file-loaded');
     } else if (msg.event === 'end-file') {
+      this.fileLoaded = false;
+      this._resolveFileLoadedWaiters(false);
       this.emit('end-file', msg);
     }
   }
@@ -278,7 +295,32 @@ class MpvController extends EventEmitter {
     return this.command(['get_property', name]);
   }
 
+  _resolveFileLoadedWaiters(ok) {
+    if (!this._fileLoadedWaiters.length) return;
+    const waiters = this._fileLoadedWaiters.splice(0, this._fileLoadedWaiters.length);
+    for (const resolve of waiters) {
+      resolve(ok);
+    }
+  }
+
+  waitForFileLoaded(timeoutMs = 5000) {
+    if (this.fileLoaded) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let timer = null;
+      const done = (ok) => {
+        if (timer) clearTimeout(timer);
+        const idx = this._fileLoadedWaiters.indexOf(done);
+        if (idx !== -1) this._fileLoadedWaiters.splice(idx, 1);
+        resolve(ok);
+      };
+      timer = setTimeout(() => done(false), timeoutMs);
+      this._fileLoadedWaiters.push(done);
+    });
+  }
+
   async loadFile(targetPath, { autoplay = true, loop = false, mute = null, start = 0 } = {}) {
+    this.fileLoaded = false;
+    this._resolveFileLoadedWaiters(false);
     await this.setProperty('pause', !autoplay);
     await this.setProperty('loop-file', loop ? 'inf' : 'no');
     if (mute !== null) {
@@ -293,6 +335,8 @@ class MpvController extends EventEmitter {
   }
 
   async stop() {
+    this.fileLoaded = false;
+    this._resolveFileLoadedWaiters(false);
     if (!this.ready) return;
     try {
       await this.command(['stop']);
@@ -359,6 +403,8 @@ class MpvController extends EventEmitter {
   }
 
   _rejectAllPending(err) {
+    this.fileLoaded = false;
+    this._resolveFileLoadedWaiters(false);
     for (const waiter of this.pending.values()) {
       waiter.reject(err);
     }
@@ -368,6 +414,7 @@ class MpvController extends EventEmitter {
   async dispose() {
     this.disposed = true;
     this.ready = false;
+    this._startPromise = null;
     this._rejectAllPending(new Error('MpvController disposed'));
     if (this.socket && !this.socket.destroyed) {
       try {

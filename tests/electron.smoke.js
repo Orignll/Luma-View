@@ -94,12 +94,13 @@ async function main() {
   const videoWin = new BrowserWindow({
     parent: mainWin,
     frame: false,
-    transparent: false,
+    transparent: true,
+    backgroundColor: '#00000000',
     show: false,
-    focusable: false,
-    backgroundColor: '#090a0e'
+    focusable: false
   });
   videoWin.setIgnoreMouseEvents(true);
+  await videoWin.loadURL('data:text/html,<html style="background:transparent"><body style="background:transparent;margin:0"></body></html>');
   videoWin.setBounds({ x: 100, y: 100, width: 640, height: 480 });
   videoWin.showInactive();
 

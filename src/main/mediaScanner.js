@@ -3,7 +3,8 @@ const path = require('path');
 const {
   probeMedia,
   summarizeProbe,
-  detectMotionPhotoOffset
+  detectMotionPhotoOffset,
+  extractAppleContentIdentifier
 } = require('./ffmpegTools');
 
 const PHOTO_EXTS = new Set([
@@ -45,20 +46,47 @@ async function runPool(items, concurrency, fn) {
   return results;
 }
 
+function dirKey(filePath) {
+  const dir = path.dirname(filePath);
+  return process.platform === 'win32' ? dir.toLowerCase() : dir;
+}
+
 function stemKey(filePath) {
-  const dir = process.platform === 'win32' ? path.dirname(filePath).toLowerCase() : path.dirname(filePath);
+  const dir = dirKey(filePath);
   const ext = path.extname(filePath);
   const base = path.basename(filePath, ext).toLowerCase();
   return `${dir}::${base}`;
 }
 
 function normalizedEditedStemKey(filePath) {
-  const dir = process.platform === 'win32' ? path.dirname(filePath).toLowerCase() : path.dirname(filePath);
+  const dir = dirKey(filePath);
   const ext = path.extname(filePath);
   const base = path.basename(filePath, ext);
-  // iPhone edited photos often appear as IMG_E1234.HEIC paired with IMG_1234.MOV
+  // iPhone edited photos often appear as IMG_E1234.HEIC paired with IMG_1234.MOV (or vice versa)
   const unedited = base.replace(/^IMG_E(\d+)$/i, 'IMG_$1').toLowerCase();
   return `${dir}::${unedited}`;
+}
+
+function getCandidateStemVariants(baseName) {
+  const variants = [baseName];
+  if (/^IMG_E(\d+)$/i.test(baseName)) {
+    variants.push(baseName.replace(/^IMG_E(\d+)$/i, 'IMG_$1'));
+  } else if (/^IMG_(\d+)$/i.test(baseName)) {
+    variants.push(baseName.replace(/^IMG_(\d+)$/i, 'IMG_E$1'));
+  }
+  return variants;
+}
+
+async function getPhotoContentId(photoPath) {
+  const makerCid = await extractAppleContentIdentifier(photoPath);
+  if (makerCid) return { cid: makerCid, photoMeta: null };
+  try {
+    const raw = await probeMedia(photoPath);
+    const meta = summarizeProbe(raw, photoPath);
+    return { cid: meta.contentIdentifier || null, photoMeta: meta };
+  } catch {
+    return { cid: null, photoMeta: null };
+  }
 }
 
 async function verifyLivePair(photoEntry, videoEntry) {
@@ -67,19 +95,20 @@ async function verifyLivePair(photoEntry, videoEntry) {
     const videoMeta = summarizeProbe(videoProbeRaw, videoEntry.path);
     const duration = videoMeta.duration;
 
-    // If explicitly short QuickTime/MP4 clip (<= 8.5s), treat as Live Photo companion.
-    // Longer clips are only paired if ContentIdentifier matches.
-    if (duration !== null && duration <= 8.5) {
-      return { isLive: true, videoMeta, photoMeta: null };
+    if (videoMeta.contentIdentifier) {
+      const { cid: photoCid, photoMeta } = await getPhotoContentId(photoEntry.path);
+      if (photoCid) {
+        return {
+          isLive: photoCid === videoMeta.contentIdentifier,
+          videoMeta,
+          photoMeta
+        };
+      }
     }
 
-    if (videoMeta.contentIdentifier) {
-      const photoProbeRaw = await probeMedia(photoEntry.path);
-      const photoMeta = summarizeProbe(photoProbeRaw, photoEntry.path);
-      if (photoMeta.contentIdentifier && photoMeta.contentIdentifier === videoMeta.contentIdentifier) {
-        return { isLive: true, videoMeta, photoMeta };
-      }
-      return { isLive: false, videoMeta, photoMeta };
+    // Short QuickTime/MP4 companion clip (<= 8.5s) sharing stem with photo
+    if (duration !== null && duration <= 8.5) {
+      return { isLive: true, videoMeta, photoMeta: null };
     }
 
     return { isLive: false, videoMeta, photoMeta: null };
@@ -129,16 +158,24 @@ async function collectDirectoryEntries(folderPath, recursive = false) {
 
 async function scanPvtBundle(pvtPath) {
   try {
-    const dirents = await fs.promises.readdir(pvtPath, { withFileTypes: true });
     let photo = null;
     let video = null;
-    for (const d of dirents) {
-      if (!d.isFile()) continue;
-      const ext = path.extname(d.name).toLowerCase();
-      const full = path.join(pvtPath, d.name);
-      if (!photo && isPhotoExt(ext)) photo = full;
-      if (!video && LIVE_COMPANION_VIDEO_EXTS.has(ext)) video = full;
+
+    async function inspectDir(dir, depth) {
+      const dirents = await fs.promises.readdir(dir, { withFileTypes: true });
+      for (const d of dirents) {
+        const full = path.join(dir, d.name);
+        if (d.isFile()) {
+          const ext = path.extname(d.name).toLowerCase();
+          if (!photo && isPhotoExt(ext)) photo = full;
+          if (!video && LIVE_COMPANION_VIDEO_EXTS.has(ext)) video = full;
+        } else if (d.isDirectory() && depth < 1) {
+          await inspectDir(full, depth + 1);
+        }
+      }
     }
+
+    await inspectDir(pvtPath, 0);
     if (photo && video) {
       const stat = await fs.promises.stat(photo);
       return {
@@ -161,19 +198,35 @@ async function scanPvtBundle(pvtPath) {
   return null;
 }
 
+function makeApplePairItem(photo, video, videoMeta, photoMeta) {
+  return {
+    id: makeItemId(photo.path),
+    type: 'live-photo',
+    liveSubtype: 'apple-pair',
+    name: photo.name,
+    ext: photo.ext,
+    path: photo.path,
+    stillPath: photo.path,
+    motionPath: video.path,
+    motionOffset: null,
+    duration: videoMeta ? videoMeta.duration : null,
+    size: photo.size + video.size,
+    stillSize: photo.size,
+    motionSize: video.size,
+    mtimeMs: photo.mtimeMs,
+    prefetchedMeta: photoMeta || null
+  };
+}
+
 async function buildMediaItems(fileEntries, pvtPackages = []) {
-  const photosByStem = new Map();
   const videosByStem = new Map();
 
   for (const entry of fileEntries) {
-    if (isPhotoExt(entry.ext)) {
-      const k = stemKey(entry.path);
-      if (!photosByStem.has(k)) photosByStem.set(k, entry);
-      const ek = normalizedEditedStemKey(entry.path);
-      if (!photosByStem.has(ek)) photosByStem.set(ek, entry);
-    } else if (LIVE_COMPANION_VIDEO_EXTS.has(entry.ext)) {
+    if (LIVE_COMPANION_VIDEO_EXTS.has(entry.ext)) {
       const k = stemKey(entry.path);
       if (!videosByStem.has(k)) videosByStem.set(k, entry);
+      const ek = normalizedEditedStemKey(entry.path);
+      if (!videosByStem.has(ek)) videosByStem.set(ek, entry);
     }
   }
 
@@ -197,39 +250,84 @@ async function buildMediaItems(fileEntries, pvtPackages = []) {
   const rejectedVideos = new Set();
   const rejectedPhotos = new Set();
 
-  // Verify candidate Apple Live Photo pairs concurrently
+  // Pass 1: Verify candidate Apple Live Photo pairs sharing filename stem
   await runPool(candidatePairs, 6, async ({ photo, video }) => {
     const check = await verifyLivePair(photo, video);
     if (check.isLive) {
-      items.push({
-        id: makeItemId(photo.path),
-        type: 'live-photo',
-        liveSubtype: 'apple-pair',
-        name: photo.name,
-        ext: photo.ext,
-        path: photo.path,
-        stillPath: photo.path,
-        motionPath: video.path,
-        motionOffset: null,
-        duration: check.videoMeta ? check.videoMeta.duration : null,
-        size: photo.size + video.size,
-        stillSize: photo.size,
-        motionSize: video.size,
-        mtimeMs: photo.mtimeMs,
-        prefetchedMeta: check.photoMeta || null
-      });
+      items.push(makeApplePairItem(photo, video, check.videoMeta, check.photoMeta));
     } else {
       rejectedPhotos.add(photo.path);
       rejectedVideos.add(video.path);
     }
   });
 
-  // Check remaining standalone photos (also check for Android Motion Photos)
+  // Pass 2: Pair remaining photos & companion videos in the same directory by Apple ContentIdentifier
+  // (Handles renamed/suffixed AirDrop/iCloud/WhatsApp/Drive files like IMG_1234 (1).HEIC + IMG_1234.MOV)
+  const unmatchedPhotos = fileEntries.filter(
+    (e) => isPhotoExt(e.ext) && (!pairedPhotoPaths.has(e.path) || rejectedPhotos.has(e.path))
+  );
+  const unmatchedCompVideos = fileEntries.filter(
+    (e) => LIVE_COMPANION_VIDEO_EXTS.has(e.ext) && (!pairedVideoPaths.has(e.path) || rejectedVideos.has(e.path))
+  );
+
+  if (unmatchedPhotos.length > 0 && unmatchedCompVideos.length > 0) {
+    const photosByDir = new Map();
+    const videosByDir = new Map();
+    for (const p of unmatchedPhotos) {
+      const dk = dirKey(p.path);
+      if (!photosByDir.has(dk)) photosByDir.set(dk, []);
+      photosByDir.get(dk).push(p);
+    }
+    for (const v of unmatchedCompVideos) {
+      const dk = dirKey(v.path);
+      if (!photosByDir.has(dk)) continue;
+      if (!videosByDir.has(dk)) videosByDir.set(dk, []);
+      videosByDir.get(dk).push(v);
+    }
+
+    for (const [dk, dirVideos] of videosByDir.entries()) {
+      const dirPhotos = photosByDir.get(dk) || [];
+      if (dirPhotos.length === 0) continue;
+
+      const probedVideos = await runPool(dirVideos, 6, async (video) => {
+        try {
+          const raw = await probeMedia(video.path);
+          const meta = summarizeProbe(raw, video.path);
+          return meta.contentIdentifier ? { video, meta } : null;
+        } catch {
+          return null;
+        }
+      });
+
+      const videosByCid = new Map();
+      for (const pv of probedVideos) {
+        if (pv && pv.meta.contentIdentifier && !videosByCid.has(pv.meta.contentIdentifier)) {
+          videosByCid.set(pv.meta.contentIdentifier, pv);
+        }
+      }
+      if (videosByCid.size === 0) continue;
+
+      await runPool(dirPhotos, 8, async (photo) => {
+        const { cid, photoMeta } = await getPhotoContentId(photo.path);
+        if (!cid) return;
+        const match = videosByCid.get(cid);
+        if (!match) return;
+        videosByCid.delete(cid);
+        pairedPhotoPaths.add(photo.path);
+        pairedVideoPaths.add(match.video.path);
+        rejectedPhotos.delete(photo.path);
+        rejectedVideos.delete(match.video.path);
+        items.push(makeApplePairItem(photo, match.video, match.meta, photoMeta));
+      });
+    }
+  }
+
+  // Check remaining standalone photos (also check for Android/Samsung/Xiaomi/OPPO Motion Photos)
   const standalonePhotos = fileEntries.filter(
     (e) => isPhotoExt(e.ext) && (!pairedPhotoPaths.has(e.path) || rejectedPhotos.has(e.path))
   );
 
-  await runPool(standalonePhotos, 8, async (entry) => {
+  await runPool(standalonePhotos, 6, async (entry) => {
     const motionOffset = await detectMotionPhotoOffset(entry.path);
     if (motionOffset !== null) {
       items.push({
@@ -303,9 +401,82 @@ function pathKey(p) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+async function getVideoContentId(videoPath, size) {
+  if (size > 60 * 1024 * 1024) return null;
+  try {
+    const raw = await probeMedia(videoPath);
+    const meta = summarizeProbe(raw, videoPath);
+    return meta.contentIdentifier || null;
+  } catch {
+    return null;
+  }
+}
+
+async function addSiblingEntry(expandedFiles, filePath, name, ext) {
+  const k = pathKey(filePath);
+  if (expandedFiles.has(k)) return;
+  const sibStat = await fs.promises.stat(filePath);
+  if (!sibStat.isFile()) return;
+  expandedFiles.set(k, {
+    path: filePath,
+    name,
+    ext,
+    size: sibStat.size,
+    mtimeMs: sibStat.mtimeMs
+  });
+}
+
+async function findLiveSiblingInDir(filePath, ext, statSize, expandedFiles) {
+  const lookingForVideo = isPhotoExt(ext);
+  if (!lookingForVideo && !LIVE_COMPANION_VIDEO_EXTS.has(ext)) return;
+
+  const matchesTargetExt = (sibExt) =>
+    lookingForVideo ? LIVE_COMPANION_VIDEO_EXTS.has(sibExt) : isPhotoExt(sibExt);
+
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath, path.extname(filePath));
+  const stemVariants = new Set(getCandidateStemVariants(base).map((v) => v.toLowerCase()));
+  const dirDirents = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
+
+  for (const d of dirDirents) {
+    if (!d.isFile()) continue;
+    const sibExt = path.extname(d.name).toLowerCase();
+    if (!matchesTargetExt(sibExt)) continue;
+    const sibBase = path.basename(d.name, path.extname(d.name));
+    const sibVariants = getCandidateStemVariants(sibBase).map((v) => v.toLowerCase());
+    if (!sibVariants.some((v) => stemVariants.has(v))) continue;
+
+    await addSiblingEntry(expandedFiles, path.join(dir, d.name), d.name, sibExt);
+    return;
+  }
+
+  const sourceCid = lookingForVideo
+    ? (await getPhotoContentId(filePath)).cid
+    : await getVideoContentId(filePath, statSize);
+  if (!sourceCid) return;
+
+  for (const d of dirDirents) {
+    if (!d.isFile()) continue;
+    const sibExt = path.extname(d.name).toLowerCase();
+    if (!matchesTargetExt(sibExt)) continue;
+    const sib = path.join(dir, d.name);
+    if (expandedFiles.has(pathKey(sib))) continue;
+
+    const sibStat = await fs.promises.stat(sib).catch(() => null);
+    if (!sibStat || !sibStat.isFile()) continue;
+    const targetCid = lookingForVideo
+      ? await getVideoContentId(sib, sibStat.size)
+      : (await getPhotoContentId(sib)).cid;
+    if (targetCid === sourceCid) {
+      await addSiblingEntry(expandedFiles, sib, d.name, sibExt);
+      return;
+    }
+  }
+}
+
 /**
  * Inspects an explicit list of dropped/opened paths.
- * If a photo is opened alone, also peeks at its directory for a Live Photo .mov companion.
+ * If a photo or companion Live video is opened alone, peeks at its directory for its Live Photo pair.
  */
 async function scanDroppedPaths(targetPaths) {
   const expandedFiles = new Map();
@@ -337,31 +508,7 @@ async function scanDroppedPaths(targetPaths) {
         mtimeMs: stat.mtimeMs
       });
 
-      // Sibling Live Photo lookup when dropping a single file
-      if (isPhotoExt(ext)) {
-        const dir = path.dirname(p);
-        const base = path.basename(p, path.extname(p));
-        const candidateBases = [base, base.replace(/^IMG_E(\d+)$/i, 'IMG_$1')];
-        for (const candBase of candidateBases) {
-          for (const vidExt of ['.MOV', '.mov', '.MP4', '.mp4']) {
-            const sib = path.join(dir, candBase + vidExt);
-            const k = pathKey(sib);
-            if (!expandedFiles.has(k) && fs.existsSync(sib)) {
-              const sibStat = await fs.promises.stat(sib);
-              if (sibStat.isFile()) {
-                expandedFiles.set(k, {
-                  path: sib,
-                  name: path.basename(sib),
-                  ext: path.extname(sib).toLowerCase(),
-                  size: sibStat.size,
-                  mtimeMs: sibStat.mtimeMs
-                });
-                break;
-              }
-            }
-          }
-        }
-      }
+      await findLiveSiblingInDir(p, ext, stat.size, expandedFiles);
     }
   }
 

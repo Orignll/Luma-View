@@ -372,6 +372,7 @@ async function startLivePlayback() {
   syncStageBounds();
   try {
     await window.luma.player.playLive({
+      item,
       loop: el.chkLiveLoop.checked,
       mute: state.liveMuted
     });
@@ -422,7 +423,8 @@ async function openViewerForItem(itemId) {
     try {
       await window.luma.player.loadVideo(item, {
         autoplay: true,
-        loop: el.chkVideoLoop.checked
+        loop: el.chkVideoLoop.checked,
+        mute: state.videoMuted
       });
     } catch (err) {
       if (seq === state.loadSeq) {
